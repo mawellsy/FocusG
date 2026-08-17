@@ -1,0 +1,17 @@
+# Secrets
+.streamlit/secrets.toml
+.env
+.env.*
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# IDE / OS
+.vscode/
+.DS_Store
+
+# Streamlit
+.streamlit/secrets.toml
