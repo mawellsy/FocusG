@@ -301,7 +301,7 @@ def calculate_beast_scores(metrics, sector):
         "High debt-to-equity",
         "Negative free cash flow yield",
         "Weak Altman Z-Score",
-        "Low data confidence"
+        "Low data confidence",
         "DCF margin of safety is extremely high; check data reliability"
     ]
 

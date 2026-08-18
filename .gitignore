@@ -8,10 +8,8 @@ __pycache__/
 *.py[cod]
 .venv/
 venv/
+.cache/
 
 # IDE / OS
 .vscode/
 .DS_Store
-
-# Streamlit
-.streamlit/secrets.toml

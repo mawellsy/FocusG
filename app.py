@@ -1,20 +1,34 @@
-import yfinance as yf
 import streamlit as st
 import pandas as pd
 import numpy as np
 import time
+from pathlib import Path
 from google import genai
 from engine import calculate_beast_scores
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from data_loader import YahooDataError, load_demo_data, load_live_data
+
+# Keep yfinance's SQLite caches in the project instead of relying on a
+# user-profile cache directory, which may not be writable in every runtime.
+YFINANCE_CACHE_DIR = Path(__file__).resolve().parent / ".cache" / "yfinance"
 
 # --- CONFIG & UI HELPERS ---
 st.set_page_config(layout="wide")
 st.title("My Custom Stock Screener")
-mode = st.radio("Choose Mode:", ["Single Stock", "Watchlist Scanner"])
+data_source = st.radio("Data Source:", ["Live Data", "Demo Data"], horizontal=True)
 
-if mode == "Single Stock":
-    ticker_symbol = st.text_input("Enter Ticker Symbol:", "AAPL")
+if data_source == "Demo Data":
+    mode = "Single Stock"
+    ticker_symbol = st.text_input("Demo Ticker:", "AAPL", disabled=True)
+    analyze_requested = st.button("Load Demo Analysis", type="primary")
+    st.caption("Demo Data uses a local cached AAPL dataset dated 2024-11-29. It is not live data.")
 else:
+    mode = st.radio("Choose Mode:", ["Single Stock", "Watchlist Scanner"])
+
+if data_source == "Live Data" and mode == "Single Stock":
+    ticker_symbol = st.text_input("Enter Ticker Symbol:", "AAPL")
+    analyze_requested = st.button("Analyze Stock", type="primary")
+elif data_source == "Live Data":
     tickers_text = st.text_area("Enter tickers separated by commas:", "AMD,NVDA,PLTR,TSLA,SOFI,CRWD,NET")
     ticker_list = [t.strip().upper() for t in tickers_text.split(",") if t.strip()]
 
@@ -109,7 +123,8 @@ def calc_cagr(df, label, periods=3):
         current, past = get_val(df, label, 0), get_val(df, label, periods)
         if pd.isna(current) or pd.isna(past) or past <= 0: return float('nan')
         return ((current / past) ** (1 / periods) - 1) * 100
-    except: return float('nan')
+    except (KeyError, IndexError, TypeError, ValueError, ZeroDivisionError, OverflowError):
+        return float('nan')
 
 def calculate_strict_f_score(income, balance, cash, sector="Unknown"):
     points, possible = 0, 0
@@ -177,37 +192,30 @@ def calculate_rsi(data, window=14):
             avg_gain.iloc[i] = (avg_gain.iloc[i-1] * (window - 1) + gain.iloc[i]) / window
             avg_loss.iloc[i] = (avg_loss.iloc[i-1] * (window - 1) + loss.iloc[i]) / window
         return 100 - (100 / (1 + (avg_gain / avg_loss))).iloc[-1]
-    except: return float('nan')
+    except (KeyError, IndexError, TypeError, ValueError, ZeroDivisionError):
+        return float('nan')
 
 def calculate_momentum_pct(data, start_months, end_months=1):
     try:
         latest_date = data.index[-1]
         start_date, end_date = latest_date - pd.DateOffset(months=start_months), latest_date - pd.DateOffset(months=end_months)
         return ((data['Close'].asof(end_date) / data['Close'].asof(start_date)) - 1) * 100
-    except: return float('nan')
+    except (KeyError, IndexError, TypeError, ValueError, ZeroDivisionError):
+        return float('nan')
 
 # --- CORE ENGINE ---
-@st.cache_data(ttl=3600, show_spinner=False)
-def analyze_ticker(ticker_symbol):
-    company = yf.Ticker(ticker_symbol)
-    balance_sheet = company.get_balance_sheet(freq="yearly").iloc[:, :4]
-    income_stmt = company.get_income_stmt(freq="yearly").iloc[:, :4]
-    cash_flow = company.get_cash_flow(freq="yearly").iloc[:, :4]
+@st.cache_data(ttl=900, show_spinner=False)
+def analyze_ticker(ticker_symbol, selected_source="Live Data"):
+    if selected_source == "Demo Data":
+        loaded = load_demo_data()
+    else:
+        loaded = load_live_data(ticker_symbol, YFINANCE_CACHE_DIR)
 
-    missing = []
-    if balance_sheet.empty:
-        missing.append("balance sheet")
-    if income_stmt.empty:
-        missing.append("income statement")
-    if cash_flow.empty:
-        missing.append("cash flow")
-    if missing:
-        raise ValueError(
-            f"Yahoo Finance returned no data for: {', '.join(missing)}"
-        )
-
-    info = company.info
-    price_history = company.history(period="2y")
+    balance_sheet = loaded["balance_sheet"].iloc[:, :4].copy()
+    income_stmt = loaded["income_statement"].iloc[:, :4].copy()
+    cash_flow = loaded["cash_flow"].iloc[:, :4].copy()
+    info = loaded["info"]
+    price_history = loaded["price_history"]
     sector = info.get('sector', 'Unknown')
 
     # Basic Financials
@@ -245,7 +253,8 @@ def analyze_ticker(ticker_symbol):
         x1, x2, x3 = (ca-cl)/total_assets, retained_earnings/total_assets, ebit/total_assets
         x4, x5 = market_cap/total_liab, rev/total_assets
         altman_z = (1.2*x1) + (1.4*x2) + (3.3*x3) + (0.6*x4) + (1.0*x5)
-    except: altman_z = float('nan')
+    except (TypeError, ValueError, ZeroDivisionError):
+        altman_z = float('nan')
 
     f_pts, f_tot = calculate_strict_f_score(income_stmt, balance_sheet, cash_flow, sector)
     f_display = f"{round((f_pts/f_tot)*9)} / 9 *" if f_tot > 0 and f_tot != 9 else (f"{f_pts} / 9" if f_tot > 0 else "N/A")
@@ -292,6 +301,10 @@ def analyze_ticker(ticker_symbol):
 
     # Valuation Variables
     current_price = info.get('currentPrice', info.get('regularMarketPrice', float('nan')))
+    if pd.isna(current_price) and not price_history.empty and "Close" in price_history:
+        current_price = price_history["Close"].iloc[-1]
+    if pd.isna(market_cap) and not pd.isna(current_price) and not pd.isna(shares):
+        market_cap = current_price * shares
     eps_ttm = info.get('trailingEps', get_val(income_stmt, "Diluted EPS"))
     
     tangible_book = get_val(balance_sheet, "Tangible Book Value")
@@ -353,7 +366,11 @@ def analyze_ticker(ticker_symbol):
         "ebitda_margin": ebitda_margin, "roe_custom": roe_custom, "roa": roa, "roce": roce,
         "pe_ratio": info.get('trailingPE', float('nan')), "pb_ratio": info.get('priceToBook', float('nan')),
         "ev_to_ebitda": info.get('enterpriseToEbitda', float('nan')), "earnings_yield": earnings_yield,
-        "rev": rev, "gp": gp, "ni": ni, "ocf": ocf
+        "rev": rev, "gp": gp, "ni": ni, "ocf": ocf,
+        "company_name": loaded["company_name"],
+        "data_source": "Demo / cached" if loaded["is_demo"] else "Yahoo Finance / live",
+        "data_as_of": loaded["as_of"],
+        "market_warnings": loaded["warnings"],
     }
 
     return metrics_packet, sector, ui_data
@@ -395,8 +412,45 @@ if mode == "Watchlist Scanner":
 
     st.stop()
 # --- SINGLE STOCK MODE LAYOUT ---
-metrics_packet, sector, data = analyze_ticker(ticker_symbol)
+if analyze_requested:
+    st.session_state["analyzed_ticker"] = ticker_symbol.strip().upper()
+    st.session_state["analyzed_source"] = data_source
+
+if "analyzed_ticker" not in st.session_state or st.session_state.get("analyzed_source") != data_source:
+    st.info("Enter a ticker symbol and select **Analyze Stock**.")
+    st.stop()
+
+ticker_symbol = st.session_state["analyzed_ticker"]
+
+try:
+    with st.spinner(f"Loading financial data for {ticker_symbol}..."):
+        metrics_packet, sector, data = analyze_ticker(ticker_symbol, data_source)
+except YahooDataError as exc:
+    st.error(str(exc))
+    st.info("Select **Demo Data** above to explore FocusG without a network connection.")
+    st.stop()
+except Exception as exc:
+    st.error(f"Calculation failed for {ticker_symbol}: {exc}")
+    st.caption(
+        "The provider returned data, but FocusG could not complete the deterministic calculations."
+    )
+    st.stop()
+
 results = calculate_beast_scores(metrics_packet, sector)
+
+if data_source == "Demo Data":
+    st.info(
+        f"Demo / cached analysis for {data['company_name']} — data as of "
+        f"{data['data_as_of']}. These values are not live."
+    )
+if data["market_warnings"]:
+    st.warning(
+        "Some Yahoo market data is unavailable. Related metrics may show N/A. "
+        "Please try again later or use Demo Data."
+    )
+    with st.expander("Yahoo diagnostic details", expanded=False):
+        for warning in data["market_warnings"]:
+            st.write(warning)
 
 main_left, gap, main_right = st.columns([10, 1, 10])
 
@@ -527,6 +581,7 @@ draw_bubble_title("🤖 AI High-Growth Beast Co-Pilot")
 
 if st.button("Generate Beast Analysis"):
     with st.spinner("Processing Python math and AI synthesis..."):
+        analysis_stage = "deterministic scoring"
         try:
             st.markdown("## 🧠 Python Engine Score")
             col1, col2, col3, col4, col5 = st.columns(5)
@@ -546,6 +601,7 @@ if st.button("Generate Beast Analysis"):
                 st.write(f"DCF Bull Case: {results['dcf_bull']} using {results['dcf_bull_growth']}% growth")
                 st.write(f"Base Case Margin of Safety: {results['margin_of_safety_base']}%")
             
+            analysis_stage = "Gemini explanation"
             client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
             prompt = f"""
                 You are a professional equity analyst. The Python engine has already calculated the score for {ticker_symbol}.
@@ -578,4 +634,10 @@ if st.button("Generate Beast Analysis"):
             with st.expander("🤖 AI Analyst Summary", expanded=True):
                 st.markdown(response.text)
         except Exception as e:
-            st.error(f"Scoring failed before AI ran: {e}")
+            if analysis_stage == "Gemini explanation":
+                st.error(
+                    f"Gemini explanation is unavailable: {e}. "
+                    "The deterministic FocusG results above remain valid."
+                )
+            else:
+                st.error(f"Deterministic scoring failed: {e}")
